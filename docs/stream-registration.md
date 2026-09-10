@@ -39,3 +39,19 @@ required to verify relay transport and desktop permissions.
 
 Public ports remain TCP 21115–21119 and UDP 21116. API HTTPS remains behind the
 reverse proxy; there is no new public port requirement.
+
+## Verified deployment (2026-09-10)
+
+The wire regression passed against an isolated instance built from commit
+`15e65e4`. The patched hbbs was then deployed while leaving the API and relay
+running. An official Linux RustDesk 1.4.9 client connected inbound to a Mac running
+1.4.9 through the public TLS WebSocket relay, received display information and
+H.265 video, and stayed connected past the original 30-second failure window.
+The live online query returned the online bit for that Mac after deployment.
+
+Both databases passed integrity checks, all pre-deployment peer IDs remained,
+and both server key files were byte-identical to backup. The temporary client's
+single connection-audit record was deleted after stopping the client; it created
+no peer or login records. Disposable protocol records were removed with the test
+database/container. Reboot behavior and complete Server Pro API parity were not
+established by this connection fix.
