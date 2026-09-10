@@ -1880,6 +1880,7 @@ dependencies = [
  "once_cell",
  "ping",
  "regex",
+ "reqwest",
  "rocket",
  "rust-ini",
  "sctgdesk-api-server",

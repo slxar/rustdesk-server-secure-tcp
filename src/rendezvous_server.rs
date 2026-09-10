@@ -62,9 +62,11 @@ enum SinkType {
     TcpStream(TcpStreamSink),
     Ws(WsSink),
 }
+#[derive(Clone)]
 struct Sink {
-    tx: SinkType,
+    tx: Arc<Mutex<SinkType>>,
     key: Arc<Mutex<Option<Encrypt>>>,
+    failed: Arc<AtomicBool>,
 }
 #[derive(Clone)]
 struct Encrypt {
@@ -118,6 +120,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct RendezvousServer {
     tcp_punch: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
+    registered: Arc<Mutex<HashMap<SocketAddr, (String, Sink)>>>,
     pm: PeerMap,
     tx: Sender,
     relay_servers: Arc<RelayServers>,
@@ -167,6 +170,7 @@ impl RendezvousServer {
         let (secure_tcp_pk_b, secure_tcp_sk_b) = box_::gen_keypair();
         let mut rs = Self {
             tcp_punch: Arc::new(Mutex::new(HashMap::new())),
+            registered: Default::default(),
             pm,
             tx: tx.clone(),
             relay_servers: Default::default(),
@@ -291,7 +295,16 @@ impl RendezvousServer {
                 }
                 Some(data) = rx.recv() => {
                     match data {
-                        Data::Msg(msg, addr) => { allow_err!(socket.send(msg.as_ref(), addr).await); }
+                        Data::Msg(msg, addr) => {
+                            let registered = self.registered.lock().await.get(&try_into_v4(addr)).cloned();
+                            if let Some((_, sink)) = registered {
+                                tokio::spawn(async move {
+                                    Self::send_to_sink(&mut Some(sink), *msg).await;
+                                });
+                            } else {
+                                allow_err!(socket.send(msg.as_ref(), addr).await);
+                            }
+                        }
                         Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
                         Data::RelayServers(rs) => { self.relay_servers = Arc::new(rs); }
                     }
@@ -464,8 +477,15 @@ impl RendezvousServer {
         key: &str,
         ws: bool,
     ) -> bool {
+        if bytes.is_empty() {
+            return self.refresh_registered(addr).await;
+        }
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
+                Some(rendezvous_message::Union::OnlineRequest(request)) => {
+                    let response = self.online_response(request.peers).await;
+                    Self::send_to_sink(sink, response).await;
+                }
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
                     // there maybe several attempt, so sink can be none
                     if let Some(sink) = sink.take() {
@@ -530,6 +550,7 @@ impl RendezvousServer {
                     Self::send_to_sink(sink, msg_out).await;
                 }
                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
+                    let id = rk.id.clone();
                     let response = self.handle_register_pk(rk, addr).await;
                     match response {
                         Err(err) => {
@@ -542,9 +563,22 @@ impl RendezvousServer {
                             return false;
                         }
                         Ok(res) => {
+                            if let Some(connection) = sink.as_ref() {
+                                if let Some(peer) = self.pm.get_in_memory(&id).await {
+                                    let mut peer = peer.write().await;
+                                    peer.socket_addr = addr;
+                                    peer.last_reg_time = Instant::now();
+                                }
+                                self.registered
+                                    .lock()
+                                    .await
+                                    .insert(try_into_v4(addr), (id, connection.clone()));
+                                self.refresh_registered(addr).await;
+                            }
                             let mut msg_out = RendezvousMessage::new();
                             msg_out.set_register_pk_response(RegisterPkResponse {
                                 result: res.into(),
+                                keep_alive: 10,
                                 ..Default::default()
                             });
                             Self::send_to_sink(sink, msg_out).await;
@@ -554,7 +588,7 @@ impl RendezvousServer {
                 }
                 Some(rendezvous_message::Union::KeyExchange(ex)) => {
                     log::trace!("KeyExchange {:?} <- bytes: {:?}", addr, hex::encode(&bytes));
-                    if ex.keys.len() != 2 {
+                    if ex.keys.len() != 2 || ex.keys[0].len() != 32 || ex.keys[1].len() != 48 {
                         log::error!("Handshake failed: invalid phase 2 key exchange message");
                         return false;
                     }
@@ -562,12 +596,14 @@ impl RendezvousServer {
                     log::trace!("KeyExchange box: {:?}", hex::encode(&ex.keys[1]));
                     let their_pk: [u8; 32] = ex.keys[0].to_vec().try_into().unwrap();
                     let cryptobox: [u8; 48] = ex.keys[1].to_vec().try_into().unwrap();
-                    let symetric_key = get_symetric_key_from_msg(
+                    let Ok(symetric_key) = get_symetric_key_from_msg(
                         self.inner.secure_tcp_sk_b.0,
                         their_pk,
                         &cryptobox,
-                    );
-                    log::debug!("KeyExchange symetric key: {:?}", hex::encode(&symetric_key));
+                    ) else {
+                        log::warn!("Invalid key exchange from {}", addr);
+                        return false;
+                    };
                     let key = secretbox::Key::from_slice(&symetric_key);
                     match key {
                         Some(key) => {
@@ -590,7 +626,7 @@ impl RendezvousServer {
                 _ => {}
             }
         }
-        false
+        self.refresh_registered(addr).await
     }
 
     async fn handle_register_pk(
@@ -825,10 +861,12 @@ impl RendezvousServer {
         {
             let mut msg_out = RendezvousMessage::new();
             if !ph.token.is_empty() {
-                let api_server = std::env::var("API_SERVER").unwrap_or_else(|_| "http://127.0.0.1:21114".to_string());
+                let api_server = std::env::var("API_SERVER")
+                    .unwrap_or_else(|_| "http://127.0.0.1:21114".to_string());
                 let api_url = api_server + "/api/currentUser";
                 let client = Client::new();
-                let res = client.post(&api_url)
+                let res = client
+                    .post(&api_url)
                     .bearer_auth(ph.token)
                     .json(&json!({ "id": ph.id, "uuid": "uuid" }))
                     .send()
@@ -839,14 +877,18 @@ impl RendezvousServer {
                 } else {
                     log::debug!("Error: {}", res.status());
                     msg_out.set_punch_hole_response(PunchHoleResponse {
-                        other_failure: String::from("The connection is not allowed. Your session expired."),
+                        other_failure: String::from(
+                            "The connection is not allowed. Your session expired.",
+                        ),
                         ..Default::default()
                     });
                     return Ok((msg_out, None));
                 }
             } else {
                 msg_out.set_punch_hole_response(PunchHoleResponse {
-                    other_failure: String::from("The connection is not allowed. You have not logged in."),
+                    other_failure: String::from(
+                        "The connection is not allowed. You have not logged in.",
+                    ),
                     ..Default::default()
                 });
                 return Ok((msg_out, None));
@@ -882,7 +924,16 @@ impl RendezvousServer {
                 }
                 ph.nat_type = NatType::SYMMETRIC.into(); // will force relay
             }
+            let stream_peer = self
+                .registered
+                .lock()
+                .await
+                .contains_key(&try_into_v4(peer_addr));
+            if stream_peer {
+                ph.nat_type = NatType::SYMMETRIC.into();
+            }
             let same_intranet: bool = !ws
+                && !stream_peer
                 && (peer_is_lan && is_lan || {
                     match (peer_addr, addr) {
                         (SocketAddr::V4(a), SocketAddr::V4(b)) => a.ip() == b.ip(),
@@ -934,27 +985,67 @@ impl RendezvousServer {
         stream: &mut FramedStream,
         peers: Vec<String>,
     ) -> ResultType<()> {
+        stream.send(&self.online_response(peers).await).await
+    }
+
+    async fn online_response(&self, peers: Vec<String>) -> RendezvousMessage {
         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
         for (i, peer_id) in peers.iter().enumerate() {
             if let Some(peer) = self.pm.get_in_memory(peer_id).await {
-                let elapsed = peer.read().await.last_reg_time.elapsed().as_millis() as i32;
-                // bytes index from left to right
-                let states_idx = i / 8;
-                let bit_idx = 7 - i % 8;
-                if elapsed < REG_TIMEOUT {
-                    states[states_idx] |= 0x01 << bit_idx;
+                if peer.read().await.last_reg_time.elapsed().as_millis() < REG_TIMEOUT as u128 {
+                    states[i / 8] |= 1 << (7 - i % 8);
                 }
             }
         }
-
-        let mut msg_out = RendezvousMessage::new();
-        msg_out.set_online_response(OnlineResponse {
+        let mut msg = RendezvousMessage::new();
+        msg.set_online_response(OnlineResponse {
             states: states.into(),
             ..Default::default()
         });
-        stream.send(&msg_out).await?;
+        msg
+    }
 
-        Ok(())
+    async fn refresh_registered(&self, addr: SocketAddr) -> bool {
+        let registration = self
+            .registered
+            .lock()
+            .await
+            .get(&try_into_v4(addr))
+            .cloned();
+        if let Some((id, _)) = registration {
+            if let Some(peer) = self.pm.get_in_memory(&id).await {
+                let mut peer = peer.write().await;
+                if peer.socket_addr == addr {
+                    peer.last_reg_time = Instant::now();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    async fn unregister(&self, addr: SocketAddr) {
+        let registration = self.registered.lock().await.remove(&try_into_v4(addr));
+        if let Some((id, _)) = registration {
+            if let Some(peer) = self.pm.get_in_memory(&id).await {
+                let mut peer = peer.write().await;
+                if peer.socket_addr == addr {
+                    peer.last_reg_time = get_expired_time();
+                }
+            }
+        }
+    }
+
+    async fn heartbeat(&self, addr: SocketAddr) {
+        let registration = self
+            .registered
+            .lock()
+            .await
+            .get(&try_into_v4(addr))
+            .cloned();
+        if let Some((_, sink)) = registration {
+            Self::send_bytes(&sink, Vec::new()).await;
+        }
     }
 
     #[inline]
@@ -967,20 +1058,34 @@ impl RendezvousServer {
 
     #[inline]
     async fn send_to_sink(sink: &mut Option<Sink>, msg: RendezvousMessage) {
-        if let Some(sink) = sink.as_mut() {
-            if let Ok(mut bytes) = msg.write_to_bytes() {
-                if let Some(enc) = &mut sink.key.lock().await.as_mut() {
+        if let (Some(sink), Ok(bytes)) = (sink.as_ref(), msg.write_to_bytes()) {
+            Self::send_bytes(sink, bytes).await;
+        }
+    }
+
+    async fn send_bytes(sink: &Sink, mut bytes: Vec<u8>) {
+        // Serialize nonce allocation with writes. Empty heartbeat frames are unencrypted.
+        let result = timeout(5000, async {
+            let mut tx = sink.tx.lock().await;
+            if sink.failed.load(Ordering::SeqCst) {
+                bail!("Stream write previously failed");
+            }
+            if !bytes.is_empty() {
+                if let Some(enc) = sink.key.lock().await.as_mut() {
                     bytes = enc.enc(&bytes);
                 }
-                match &mut sink.tx {
-                    SinkType::TcpStream(s) => {
-                        allow_err!(s.send(Bytes::from(bytes)).await);
-                    }
-                    SinkType::Ws(ws) => {
-                        allow_err!(ws.send(tungstenite::Message::Binary(bytes)).await);
-                    }
-                }
             }
+            match &mut *tx {
+                SinkType::TcpStream(s) => s.send(Bytes::from(bytes)).await?,
+                SinkType::Ws(s) => s.send(tungstenite::Message::Binary(bytes)).await?,
+            }
+            Ok::<(), hbb_common::anyhow::Error>(())
+        })
+        .await;
+        if !matches!(result, Ok(Ok(()))) {
+            // Never reuse an encryption nonce sequence after an ambiguous/partial write.
+            sink.failed.store(true, Ordering::SeqCst);
+            log::warn!("Rendezvous stream write failed; closing registration");
         }
     }
 
@@ -1279,17 +1384,32 @@ impl RendezvousServer {
         ws: bool,
     ) -> ResultType<()> {
         let mut sink;
+        let mut timer = interval(Duration::from_secs(10));
+        let mut last_received = Instant::now();
         if ws {
             let ws_stream = tokio_tungstenite::accept_async(stream).await?;
             let (a, mut b) = ws_stream.split();
             sink = Some(Sink {
-                tx: SinkType::Ws(a),
+                tx: Arc::new(Mutex::new(SinkType::Ws(a))),
                 key: Arc::new(Mutex::new(None)),
+                failed: Default::default(),
             });
-            while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
-                if let tungstenite::Message::Binary(bytes) = msg {
-                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
-                        break;
+            loop {
+                tokio::select! {
+                    msg = b.next() => {
+                        match msg {
+                            Some(Ok(tungstenite::Message::Binary(bytes))) => {
+                                last_received = Instant::now();
+                                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await { break; }
+                            }
+                            Some(Ok(tungstenite::Message::Close(_))) | None | Some(Err(_)) => break,
+                            _ => {}
+                        }
+                    }
+                    _ = timer.tick() => {
+                        if last_received.elapsed().as_millis() >= REG_TIMEOUT as u128
+                            || sink.as_ref().map(|s| s.failed.load(Ordering::SeqCst)).unwrap_or(false) { break; }
+                        self.heartbeat(addr).await;
                     }
                 }
             }
@@ -1297,30 +1417,40 @@ impl RendezvousServer {
             let (a, mut b) = Framed::new(stream, BytesCodec::new()).split();
             let enc = Arc::new(Mutex::new(None));
             sink = Some(Sink {
-                tx: SinkType::TcpStream(a),
+                tx: Arc::new(Mutex::new(SinkType::TcpStream(a))),
                 key: enc.clone(),
+                failed: Default::default(),
             });
             // Avoid key exchange if answering on nat helper port
             if !key.is_empty() {
                 self.key_exchange_phase1(addr, &mut sink).await;
             }
-            while let Ok(Some(Ok(mut bytes))) = timeout(30_000, b.next()).await {
-                let mut enc_lock = enc.lock().await;
-                if enc_lock.is_some() {
-                    if let Ok(dec) = enc_lock.as_mut().unwrap().dec(&bytes) {
-                        bytes.clear();
-                        bytes.put_slice(&dec);
-                    } else {
-                        log::warn!("Decryption error from {}", addr);
-                        break;
+            loop {
+                tokio::select! {
+                    incoming = b.next() => {
+                        let Some(Ok(mut bytes)) = incoming else { break; };
+                        last_received = Instant::now();
+                        // RustDesk echoes zero-length heartbeat frames without encrypting them.
+                        if !bytes.is_empty() {
+                            let mut enc_lock = enc.lock().await;
+                            if let Some(enc) = enc_lock.as_mut() {
+                                match enc.dec(&bytes) {
+                                    Ok(dec) => { bytes.clear(); bytes.put_slice(&dec); }
+                                    Err(_) => { log::warn!("Decryption error from {}", addr); break; }
+                                }
+                            }
+                        }
+                        if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await { break; }
                     }
-                }
-                drop(enc_lock);
-                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
-                    break;
+                    _ = timer.tick() => {
+                        if last_received.elapsed().as_millis() >= REG_TIMEOUT as u128
+                            || sink.as_ref().map(|s| s.failed.load(Ordering::SeqCst)).unwrap_or(false) { break; }
+                        self.heartbeat(addr).await;
+                    }
                 }
             }
         }
+        self.unregister(addr).await;
         if sink.is_none() {
             self.tcp_punch.lock().await.remove(&try_into_v4(addr));
         }
@@ -1513,7 +1643,7 @@ fn get_symetric_key_from_msg(
     our_sk_b: [u8; 32],
     their_pk_b: [u8; 32],
     sealed_value: &[u8; 48],
-) -> [u8; 32] {
+) -> Result<[u8; 32], ()> {
     let their_pk_b = box_::PublicKey(their_pk_b);
     let nonce = box_::Nonce([0u8; box_::NONCEBYTES]);
     let sk = box_::SecretKey(our_sk_b);
@@ -1522,8 +1652,8 @@ fn get_symetric_key_from_msg(
         Ok(key) => {
             let mut key_array = [0u8; 32];
             key_array.copy_from_slice(&key);
-            key_array
+            Ok(key_array)
         }
-        Err(e) => panic!("Error while opening the seal key{:?}", e),
+        Err(_) => Err(()),
     }
 }
