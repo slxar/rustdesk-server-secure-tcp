@@ -4,6 +4,7 @@ Registers random codex-test IDs; destroy the disposable server/data after runnin
 """
 import asyncio
 import base64
+import hashlib
 import os
 import sys
 import uuid
@@ -70,7 +71,7 @@ async def recv_message(conn, expected):
 class SecureTCP:
     def __init__(self, reader, writer):
         self.reader, self.writer = reader, writer
-        self.box = None
+        self.box = self.receive_box = None
         self.send_seq = self.recv_seq = 0
 
     async def send(self, data):
@@ -87,7 +88,7 @@ class SecureTCP:
         data = await self.reader.readexactly(int.from_bytes(head, 'little') >> 2)
         if data and self.box:
             self.recv_seq += 1
-            data = self.box.decrypt(data, self.recv_seq.to_bytes(24, 'little'))
+            data = self.receive_box.decrypt(data, self.recv_seq.to_bytes(24, 'little'))
         return data
 
     async def close(self):
@@ -95,7 +96,7 @@ class SecureTCP:
         await self.writer.wait_closed()
 
     @classmethod
-    async def connect(cls, address, key):
+    async def connect(cls, address, key, version=0):
         host, port = address.rsplit(':', 1)
         conn = cls(*await asyncio.open_connection(host, int(port)))
         hello = await recv_message(conn, 25)
@@ -103,8 +104,21 @@ class SecureTCP:
         private = PrivateKey.generate()
         secret = os.urandom(32)
         encrypted = Box(private, PublicKey(server_box_key)).encrypt(secret, bytes(24)).ciphertext
-        await conn.send(field(25, field(1, bytes(private.public_key)) + field(1, encrypted)))
-        conn.box = SecretBox(secret)
+        reply = field(1, bytes(private.public_key)) + field(1, encrypted)
+        if version:
+            params = VerifyKey(base64.b64decode(key)).verify(hello[3][0])
+            assert params.startswith(b'rdkx-params')
+            signed = fields(params[len(b'rdkx-params'):])
+            assert signed[1] == [server_box_key] and signed[2] == hello[2] == [1]
+            reply += varint(2 << 3) + varint(version)
+        await conn.send(field(25, reply))
+        def stream_key(direction):
+            if not version:
+                return SecretBox(secret)
+            data = (b'rdkx-spl' + bytes([direction]) + hello[2][0].to_bytes(4, 'little')
+                    + version.to_bytes(4, 'little') + bytes(private.public_key) + server_box_key)
+            return SecretBox(hashlib.blake2b(data, key=secret, digest_size=32).digest())
+        conn.box, conn.receive_box = stream_key(1), stream_key(2)
         return conn
 
 
@@ -136,6 +150,32 @@ async def routed_request(ws_url, target, peer_id, server_key):
             peer_info = fields(VerifyKey(base64.b64decode(server_key)).verify(response[5][0]))
             assert peer_info[1] == [peer_id.encode()]
             assert len(peer_info[2][0]) == 32
+
+
+async def native_route(address, target, peer_id, key, forced):
+    caller = await SecureTCP.connect(address, key, version=1)
+    try:
+        request = field(1, peer_id) + field(3, key) + field(6, '1.5.5')
+        if forced:
+            request += varint(8 << 3) + varint(1)
+        await caller.send(field(8, request))
+        if forced:
+            assert (await recv_message(target, 9))[3] == [2]
+            return
+        fetch = await recv_message(target, 12)
+        reply = await SecureTCP.connect(address, key, version=1)
+        try:
+            local = os.urandom(8)
+            await reply.send(field(13, field(1, fetch[1][0]) + field(2, local)
+                                   + field(4, peer_id) + field(5, '1.5.5')))
+            response = await recv_message(caller, 11)
+            assert response[6] == [1] and response[1] == [local]
+            signed = VerifyKey(base64.b64decode(key)).verify(response[2][0])
+            assert fields(signed)[1] == [peer_id.encode()]
+        finally:
+            await reply.close()
+    finally:
+        await caller.close()
 
 
 async def main():
@@ -171,6 +211,16 @@ async def main():
         await online(ws_url, peer_id, True)
         await routed_request(ws_url, tcp, peer_id, key)
         print('PASS encrypted TCP: signed key exchange, heartbeat nonce continuity, inbound routing', flush=True)
+    finally:
+        await tcp.close()
+    await asyncio.sleep(.2)
+    await online(ws_url, peer_id, False)
+    tcp = await SecureTCP.connect(tcp_addr, key, version=1)
+    try:
+        await register(tcp, peer_id, identity)
+        await native_route(tcp_addr, tcp, peer_id, key, False)
+        await native_route(tcp_addr, tcp, peer_id, key, True)
+        print('PASS encrypted v1: native LAN route, signed host key and explicit relay', flush=True)
     finally:
         await tcp.close()
     await asyncio.sleep(.2)

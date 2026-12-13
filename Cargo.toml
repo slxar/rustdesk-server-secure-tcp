@@ -1,6 +1,6 @@
 [package]
 name = "hbbs"
-version = "1.1.99-47"
+version = "1.1.16-sctg.13"
 authors = ["sctg <sctgdesk@k-cloud.pp.ua>", "rustdesk <info@rustdesk.com>"]
 edition = "2021"
 build = "build.rs"
@@ -30,8 +30,8 @@ mac_address = "1.1"
 whoami = "1.5"
 base64 = "0.22"
 axum = { version = "0.5", features = ["headers"] }
-sqlx = { version = "0.8", features = [
-    "runtime-tokio-rustls",
+sqlx = { version = "0.9", features = [
+    "runtime-tokio",
     "sqlite",
     "macros",
     "chrono",
@@ -56,16 +56,53 @@ ipnetwork = "0.20"
 local-ip-address = "0.6"
 dns-lookup = "2.0"
 ping = "0.5"
-sctgdesk-api-server = { git = "https://github.com/sctg-development/sctgdesk-api-server.git", branch = "main" }
+sctgdesk-api-server = { path = "crates/api-server", default-features = false }
+flate2 = "1.0"
 
-rocket = { version = "0.5", features = ["json", "secrets"] }
+rocket = { version = "0.5", default-features = false, features = ["json", "secrets"] }
 num_cpus = "1.16"
 
-reqwest = { version = "0.12", default-features = false, features = ["json","rustls-tls"] }
+
+[features]
+# S3 download links of the API server (AWS SDK, about 2 MB). Left out of the builds for small routers:
+# cargo build --no-default-features
+default = ["s3"]
+s3 = ["sctgdesk-api-server/s3"]
+
+[dev-dependencies]
+tar = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+# runs hbbs and hbbr as Windows services (src/windows_service.rs)
+windows-service = "0.8"
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+# https://github.com/rustdesk/rustdesk-server-pro/issues/189, using native-tls for better tls support
+reqwest = { git = "https://github.com/rustdesk-org/reqwest", features = ["blocking", "socks", "json", "native-tls", "gzip"], default-features=false }
+
+[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+reqwest = { git = "https://github.com/rustdesk-org/reqwest", features = ["blocking", "socks", "json", "rustls-tls", "rustls-tls-native-roots", "gzip"], default-features=false }
+
+# hbb_common pulls native-tls, hence OpenSSL. The static musl builds (Docker image, release zips)
+# cannot find a system OpenSSL for their target: build it from source there.
+[target.'cfg(target_env = "musl")'.dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
 
 [build-dependencies]
 hbb_common = { path = "libs/hbb_common" }
 
 [workspace]
-members = ["libs/hbb_common"]
+members = ["libs/hbb_common", "crates/*"]
 exclude = ["ui"]
+
+#https://github.com/johnthagen/min-sized-rust
+#https://doc.rust-lang.org/cargo/reference/profiles.html#default-profiles
+[profile.release]
+lto = true
+codegen-units = 1
+# hbbs runs the API server in-process: with "abort" a panic in a request handler stops the
+# rendezvous server (see fix/token-parse-panic). Rocket catches unwinding panics and answers 500.
+panic = 'unwind'
+strip = true
+#opt-level = 'z' # only have smaller size after strip # Default is 3, better performance
+#rpath = true # Not needed

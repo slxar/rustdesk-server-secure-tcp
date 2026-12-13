@@ -1,0 +1,35 @@
+# All the fields are required
+[s3config]
+# The latest release page of the software
+# This page must redirect to an URL that contains the version number
+# Example: https://github.com/rustdesk/rustdesk/releases/tag/1.2.3-2
+Page = "https://github.com/rustdesk/rustdesk/releases/latest"
+
+# The endpoint of the S3 compatible storage
+Endpoint = "https://compat.objectstorage.eu-london-1.oraclecloud.com"
+# The region of the S3 compatible storage
+Region = "eu-london-1"
+# The access key of the S3 compatible storage
+AccessKey = "c324ead11faa0d87337c07ddc4a1129fab76188d"
+# The secret key of the S3 compatible storage
+SecretKey = "GJurV55f/LD36kjZFpchZMj/uvgTqxHyFkBchUUa8KA="
+# The bucket of the S3 compatible storage
+Bucket = "aezoz24elapn"
+# A key below is either the object itself (sctgdesk-1.2.6.dmg), or contains {version} to designate the newest
+# version found in the bucket (sctgdesk-{version}.dmg): nothing has to be edited at each release.
+# The bucket is listed at most every five minutes.
+#
+# ListBucket is needed to find the newest version on Oracle Cloud, where Bucket above is the namespace and the keys
+# start with the real bucket. Leave it out for other S3 services.
+# ListBucket = "master"
+
+# The path of the S3 compatible storage containing the Windows 64-bit version
+Windows64Key = "master/sctgdesk-releases/sctgdesk-1.2.6-x86_64.exe"
+# The path of the S3 compatible storage containing the Windows 32-bit version
+Windows32Key = "master/sctgdesk-releases/sctgdesk-{version}-i686.exe"
+# The path of the S3 compatible storage containing the MacOS Intel version
+OSXKey = "master/sctgdesk-releases/sctgdesk-{version}-x86_64.dmg"
+# The path of the S3 compatible storage containing the MacOS Apple silicon version
+OSXArm64Key = "master/sctgdesk-releases/sctgdesk-{version}-aarch64.dmg"
+# The path of the S3 compatible storage containing the IOs version
+IOSKey = "master/sctgdesk-releases/sctgdesk-1.2.6.ipa"
